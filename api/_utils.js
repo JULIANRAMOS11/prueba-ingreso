@@ -74,6 +74,14 @@ async function querySupabaseAdmin(path, options = {}) {
 
   if (!response.ok) {
     const errorText = await response.text();
+    if (response.status === 521 || response.status === 502 || response.status === 503 || response.status === 504) {
+      const unavailableErr = new Error(
+        `SUPABASE_UNAVAILABLE (${response.status}): El servidor de base de datos está despertando o en mantenimiento temporal.`
+      );
+      unavailableErr.code = 'SUPABASE_UNAVAILABLE';
+      unavailableErr.httpStatus = response.status;
+      throw unavailableErr;
+    }
     throw new Error(`Error en Supabase (${response.status}): ${errorText}`);
   }
 

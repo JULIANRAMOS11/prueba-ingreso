@@ -69,6 +69,22 @@ module.exports = async (req, res) => {
     const current = Array.isArray(existingList) && existingList.length > 0 ? existingList[0] : null;
 
     // --------------------------------------------------------------------------
+    // ACCIÓN: STATUS (Consulta rápida sin crear registro, útil tras desbloqueo)
+    // --------------------------------------------------------------------------
+    if (action === 'status') {
+      if (!current) {
+        return res.status(200).json({ status: 'NO_REGISTRADO', cedula: cleanCedula });
+      }
+      return res.status(200).json({
+        status: current.estado,
+        nombre: current.nombre,
+        cedula: current.cedula,
+        motivo: current.motivo_bloqueo || null,
+        fecha: current.fecha
+      });
+    }
+
+    // --------------------------------------------------------------------------
     // ACCIÓN: CHECK-OR-START (Ingreso inicial del candidato)
     // --------------------------------------------------------------------------
     if (action === 'check-or-start') {
@@ -378,6 +394,11 @@ module.exports = async (req, res) => {
     return res.status(400).json({ error: 'Acción no reconocida.' });
   } catch (err) {
     console.error('Error en /api/candidate:', err);
+    if (err && err.code === 'SUPABASE_UNAVAILABLE') {
+      return res.status(503).json({
+        error: 'La base de datos estuvo inactiva y está reactivándose. Por favor espere 30 segundos e intente nuevamente.'
+      });
+    }
     return res.status(500).json({ error: 'Error interno en el servidor de evaluación.' });
   }
 };

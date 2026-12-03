@@ -333,8 +333,8 @@ const DatabaseService = {
       if (res.ok) {
         return data;
       }
-      if (res.status === 404) {
-        return null; // Endpoint no desplegado o entorno puramente estático
+      if (res.status === 404 || ((res.status === 405 || res.status === 501) && !data.error)) {
+        return null; // Endpoint no desplegado o servidor local estático (Live Server / serve)
       }
       return {
         _error: true,
@@ -485,12 +485,10 @@ const DatabaseService = {
   async insertCandidate(candidate) {
     if (supabaseClient) {
       try {
-        const { data, error } = await supabaseClient
+        const { error } = await supabaseClient
           .from('pruebas_nomina')
-          .insert([candidate])
-          .select()
-          .single();
-        if (!error && data) return data;
+          .insert([candidate]);
+        if (!error) return { ...candidate, fecha: candidate.fecha || new Date().toISOString() };
       } catch (err) {
         console.warn(err);
       }
@@ -501,12 +499,11 @@ const DatabaseService = {
   async updateCandidate(cedula, updates) {
     if (supabaseClient) {
       try {
-        const { data, error } = await supabaseClient
+        const { error } = await supabaseClient
           .from('pruebas_nomina')
           .update(updates)
-          .eq('cedula', cedula)
-          .select();
-        if (!error && data && data[0]) return data[0];
+          .eq('cedula', cedula);
+        if (!error) return { cedula, ...updates };
       } catch (err) {
         console.warn(err);
       }
@@ -995,6 +992,12 @@ const ScreenAudioRecorder = {
 
   async requestPermissionsAndStart() {
     this.recordedChunks = [];
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      const unsupportedErr = new Error('Este navegador o dispositivo no soporta captura de pantalla completa.');
+      unsupportedErr.code = 'UNSUPPORTED_DEVICE';
+      throw unsupportedErr;
+    }
 
     // 1. Captura de pantalla completa a 1-2 FPS
     this.screenStream = await navigator.mediaDevices.getDisplayMedia({
@@ -1833,22 +1836,31 @@ async function handleCandidateLogin(e) {
   };
   AppState.candidateMeta = candidateInfo;
 
-  // 1. Verificar si ya fue bloqueado previamente en esta sesión de navegador
-  const cachedBlockedCedula = sessionStorage.getItem('LP_BLOCKED_CEDULA');
-  if (cachedBlockedCedula === cedula) {
-    renderBlockedView({
-      nombre: sessionStorage.getItem('LP_BLOCKED_NAME') || fullName,
-      cedula: cedula,
-      motivo_bloqueo: sessionStorage.getItem('LP_BLOCKED_REASON'),
-      fecha: sessionStorage.getItem('LP_BLOCKED_TIMESTAMP')
-    });
-    return;
-  }
-
-  // 2. Consultar el estado en el backend seguro /api/candidate
-  showToast('Verificando', 'Validando identidad y estado de evaluación...', 'info');
+  // 1. Solicitar permisos de pantalla completa INMEDIATAMENTE dentro del gesto de clic del usuario
+  // (Evita que Chrome/Edge/Firefox bloqueen getDisplayMedia si el servidor tarda >5s en responder,
+  //  y evita iniciar el cronómetro de 90 min antes de que el candidato comparta "Toda la pantalla").
+  const btnStart = document.getElementById('btnStartExam');
+  if (btnStart) btnStart.disabled = true;
 
   try {
+    try {
+      showToast('Supervisión de Pantalla', 'Seleccione la pestaña "Toda la pantalla" y presione Compartir...', 'info');
+      await ScreenAudioRecorder.requestPermissionsAndStart();
+    } catch (mediaErr) {
+      console.warn('Permisos de grabación denegados o no compatibles:', mediaErr);
+      let msg = 'Debe autorizar compartir toda la pantalla y micrófono para cumplir el protocolo antifraude y la Ley 1581.';
+      if (mediaErr && mediaErr.code === 'NOT_FULL_MONITOR') {
+        msg = 'Debe seleccionar obligatoriamente la pestaña "Toda la pantalla" (no una pestaña ni una ventana individual) para supervisar el uso de Excel.';
+      } else if (mediaErr && mediaErr.code === 'UNSUPPORTED_DEVICE') {
+        msg = 'Debe abrir la prueba desde un computador (PC o portátil) usando Google Chrome o Microsoft Edge (no se permite celular ni tablet).';
+      }
+      showToast('Compartir Toda la Pantalla es Obligatorio', msg, 'error');
+      return;
+    }
+
+    // 2. Consultar y registrar estado en el backend seguro /api/candidate
+    showToast('Verificando', 'Validando identidad y habilitando evaluación...', 'info');
+
     const serverCheck = await DatabaseService.candidateAction('check-or-start', {
       cedula,
       nombre: fullName,
@@ -1856,9 +1868,11 @@ async function handleCandidateLogin(e) {
     });
 
     if (serverCheck) {
-      // Manejo de errores de validación de negocio (duplicados de correo/nombre, edad < 18, etc.)
+      // Manejo de errores de validación de negocio (duplicados de correo/nombre, BD despertando, etc.)
       if (serverCheck._error) {
-        showToast('Registro No Permitido', serverCheck.error, 'error');
+        ScreenAudioRecorder.stopStreams();
+        ScreenAudioRecorder.isRecording = false;
+        showToast('Aviso del Sistema', serverCheck.error, 'error');
         if (serverCheck.field === 'correo' && DOM.candidateEmail) {
           DOM.candidateEmail.focus();
           DOM.candidateEmail.classList.add('input-error');
@@ -1873,6 +1887,8 @@ async function handleCandidateLogin(e) {
       }
 
       if (serverCheck.status === 'BLOQUEADO') {
+        ScreenAudioRecorder.stopStreams();
+        ScreenAudioRecorder.isRecording = false;
         sessionStorage.setItem('LP_BLOCKED_CEDULA', serverCheck.cedula);
         sessionStorage.setItem('LP_BLOCKED_REASON', serverCheck.motivo);
         sessionStorage.setItem('LP_BLOCKED_NAME', serverCheck.nombre);
@@ -1882,23 +1898,20 @@ async function handleCandidateLogin(e) {
       }
 
       if (serverCheck.status === 'FINALIZADO') {
+        ScreenAudioRecorder.stopStreams();
+        ScreenAudioRecorder.isRecording = false;
         showToast('Prueba Ya Presentada', 'Usted ya completó y envió esta evaluación anteriormente.', 'warning');
         renderFinishedView(serverCheck);
         return;
       }
 
       if (serverCheck.status === 'EN_CURSO') {
-        // Solicitar permisos de grabación de pantalla y audio antes de ingresar al examen
-        try {
-          showToast('Iniciando Grabación', 'Por favor seleccione "Toda la pantalla" en el diálogo del navegador...', 'info');
-          await ScreenAudioRecorder.requestPermissionsAndStart();
-        } catch (mediaErr) {
-          console.warn('Permisos de grabación denegados o cancelados:', mediaErr);
-          const msg = (mediaErr && mediaErr.code === 'NOT_FULL_MONITOR')
-            ? 'Debe seleccionar obligatoriamente la pestaña "Toda la pantalla" (no una pestaña ni una ventana individual) para supervisar el uso de Excel.'
-            : 'Debe autorizar compartir toda la pantalla y micrófono para cumplir el protocolo antifraude y la Ley 1581.';
-          showToast('Compartir Toda la Pantalla es Obligatorio', msg, 'error');
-          return;
+        // Si el candidato había sido desbloqueado previamente por RR.HH., limpiar rastro local
+        if (sessionStorage.getItem('LP_BLOCKED_CEDULA') === cedula) {
+          sessionStorage.removeItem('LP_BLOCKED_CEDULA');
+          sessionStorage.removeItem('LP_BLOCKED_REASON');
+          sessionStorage.removeItem('LP_BLOCKED_NAME');
+          sessionStorage.removeItem('LP_BLOCKED_TIMESTAMP');
         }
 
         if (serverCheck.resuming) {
@@ -1912,8 +1925,7 @@ async function handleCandidateLogin(e) {
       }
     }
 
-    // Fallback local si la API estuviera desconectada
-    // Validar duplicidad en fallback
+    // Fallback local si la API estuviera desconectada (entorno estático de desarrollo)
     const allLocal = await DatabaseService.getAllCandidates();
     const cleanMail = email.toLowerCase();
     const cleanNormName = fullName.toLowerCase().replace(/\s+/g, ' ');
@@ -1923,6 +1935,8 @@ async function handleCandidateLogin(e) {
       return c.cedula !== cedula && cMail === cleanMail;
     });
     if (dupEmail) {
+      ScreenAudioRecorder.stopStreams();
+      ScreenAudioRecorder.isRecording = false;
       showToast('Correo Ya Registrado', 'El correo electrónico ya se encuentra registrado por otro candidato en la plataforma.', 'error');
       if (DOM.candidateEmail) {
         DOM.candidateEmail.focus();
@@ -1936,6 +1950,8 @@ async function handleCandidateLogin(e) {
       return c.cedula !== cedula && cName === cleanNormName;
     });
     if (dupName) {
+      ScreenAudioRecorder.stopStreams();
+      ScreenAudioRecorder.isRecording = false;
       showToast('Nombre Ya Registrado', 'Los nombres y apellidos ya se encuentran registrados en la convocatoria con otro número de documento.', 'error');
       if (DOM.candidateNombres) {
         DOM.candidateNombres.focus();
@@ -1948,38 +1964,22 @@ async function handleCandidateLogin(e) {
 
     if (existing) {
       if (existing.estado === 'BLOQUEADO') {
+        ScreenAudioRecorder.stopStreams();
+        ScreenAudioRecorder.isRecording = false;
         renderBlockedView(existing);
         return;
       }
       if (existing.estado === 'FINALIZADO') {
+        ScreenAudioRecorder.stopStreams();
+        ScreenAudioRecorder.isRecording = false;
         showToast('Prueba Ya Presentada', 'Usted ya completó y envió esta evaluación anteriormente.', 'warning');
         renderFinishedView(existing);
         return;
       }
       if (existing.estado === 'EN_CURSO') {
-        try {
-          await ScreenAudioRecorder.requestPermissionsAndStart();
-        } catch (mediaErr) {
-          const msg = (mediaErr && mediaErr.code === 'NOT_FULL_MONITOR')
-            ? 'Debe seleccionar obligatoriamente "Toda la pantalla" (no una pestaña ni una ventana individual) para continuar.'
-            : 'Debe autorizar compartir toda la pantalla y micrófono para continuar.';
-          showToast('Compartir Toda la Pantalla es Obligatorio', msg, 'error');
-          return;
-        }
         startExamView(existing, existing.respuestas || {});
         return;
       }
-    }
-
-    // Candidato nuevo en fallback
-    try {
-      await ScreenAudioRecorder.requestPermissionsAndStart();
-    } catch (mediaErr) {
-      const msg = (mediaErr && mediaErr.code === 'NOT_FULL_MONITOR')
-        ? 'Debe seleccionar obligatoriamente "Toda la pantalla" (no una pestaña ni una ventana individual) para iniciar la prueba.'
-        : 'Debe autorizar compartir toda la pantalla y micrófono para iniciar la prueba.';
-      showToast('Compartir Toda la Pantalla es Obligatorio', msg, 'error');
-      return;
     }
 
     const newRecord = {
@@ -1995,8 +1995,12 @@ async function handleCandidateLogin(e) {
     startExamView(saved || newRecord);
 
   } catch (err) {
+    ScreenAudioRecorder.stopStreams();
+    ScreenAudioRecorder.isRecording = false;
     console.error('Error al procesar inicio de candidato:', err);
     showToast('Error', 'No se pudo conectar con el sistema de evaluación. Intente nuevamente.', 'error');
+  } finally {
+    if (btnStart) btnStart.disabled = false;
   }
 }
 
@@ -3086,7 +3090,8 @@ function initApp() {
     return;
   }
 
-  // 5. Vista Candidato: Comprobar bloqueo previo en sesión
+  // 5. Vista Candidato: Comprobar bloqueo previo en sesión, verificando contra el servidor
+  // por si Recursos Humanos (Paola) ya desbloqueó al candidato desde el Panel Administrativo.
   const blockedCedula = sessionStorage.getItem('LP_BLOCKED_CEDULA');
   if (blockedCedula) {
     renderBlockedView({
@@ -3095,6 +3100,20 @@ function initApp() {
       motivo_bloqueo: sessionStorage.getItem('LP_BLOCKED_REASON'),
       fecha: sessionStorage.getItem('LP_BLOCKED_TIMESTAMP')
     });
+
+    DatabaseService.candidateAction('status', { cedula: blockedCedula }).then((serverStatus) => {
+      if (serverStatus && !serverStatus._error && serverStatus.status !== 'BLOQUEADO') {
+        sessionStorage.removeItem('LP_BLOCKED_CEDULA');
+        sessionStorage.removeItem('LP_BLOCKED_REASON');
+        sessionStorage.removeItem('LP_BLOCKED_NAME');
+        sessionStorage.removeItem('LP_BLOCKED_TIMESTAMP');
+        hideAllViews();
+        if (DOM.viewIdentification) {
+          DOM.viewIdentification.classList.remove('hidden');
+        }
+        showToast('Acceso Restablecido', 'Recursos Humanos ha habilitado nuevamente su ingreso a la prueba.', 'success');
+      }
+    }).catch(() => {});
     return;
   }
 
