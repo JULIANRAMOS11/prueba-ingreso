@@ -655,6 +655,19 @@ function exitFullScreenMode() {
 // ==============================================================================
 // 7. SISTEMA ANTIFRAUDE ESTRICTO (ACTIVO ÚNICAMENTE EN EXAMEN)
 // ==============================================================================
+// Valida si el texto del portapapeles corresponde exclusivamente a una cifra numérica corta de Excel
+// (ej. "$4.441.667", "177666,67", "41,18%", "-355.333") y rechaza cualquier letra, palabra o párrafo.
+function isNumericExcelPaste(rawText) {
+  if (typeof rawText !== 'string') return false;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > 32) return false;
+  if (!/\d/.test(trimmed)) return false;
+  if (/[a-zA-ZáéíóúÁÉÍÓÚàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛñÑüÜçÇ]/.test(trimmed)) return false;
+  // Rechazar saltos de línea internos (múltiples filas/celdas o bloques)
+  if (/[\r\n]/.test(trimmed)) return false;
+  return /^[\d\s\$\.,%\+\-\/\*\=\(\):]+$/.test(trimmed);
+}
+
 const AntiFraudSystem = {
   isPaused: false,
   eventHandlers: {},
@@ -705,38 +718,80 @@ const AntiFraudSystem = {
         this.triggerBlock('Intento de navegación hacia atrás o cambio de página en el navegador.');
       },
 
-      // 6. Intento de copiar
+      // 6. Bloqueo total de copiar dentro de la plataforma (Ctrl+C / menú copiar)
       copy: (e) => {
         if (!AppState.isExamActive || AppState.isBlocked || this.isPaused) return;
-        const targetTag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-        if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
-          // Permitir copiar contenido propio en campos de respuesta
-          return;
-        }
         e.preventDefault();
-        showToast('Acción Restringida', 'El copiado de preguntas está protegido durante la evaluación.', 'warning');
+        showToast(
+          'Copia Bloqueada',
+          'Copiar contenido dentro de la plataforma está deshabilitado durante la evaluación.',
+          'warning'
+        );
       },
 
-      // 7. Intento de cortar
+      // 7. Bloqueo total de cortar dentro de la plataforma (Ctrl+X / menú cortar)
       cut: (e) => {
         if (!AppState.isExamActive || AppState.isBlocked || this.isPaused) return;
-        const targetTag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-        if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
-          return;
-        }
         e.preventDefault();
+        showToast(
+          'Acción Bloqueada',
+          'Cortar contenido dentro de la plataforma está deshabilitado durante la evaluación.',
+          'warning'
+        );
       },
 
-      // 8. Pegado controlado (Permite pegar cifras y cálculos en inputs y textareas)
+      // 8. Pegado estrictamente filtrado: SOLO acepta cifras numéricas cortas de Excel; bloquea cualquier texto o párrafo
       paste: (e) => {
         if (!AppState.isExamActive || AppState.isBlocked || this.isPaused) return;
-        const targetTag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-        if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
-          // Permitir pegar cifras calculadas o números desde Excel
+        e.preventDefault();
+
+        const target = e.target;
+        const targetTag = (target && target.tagName) ? target.tagName.toUpperCase() : '';
+        if (targetTag !== 'INPUT' && targetTag !== 'TEXTAREA') {
+          showToast('Acción Restringida', 'El pegado está deshabilitado fuera de los campos de respuesta.', 'warning');
           return;
         }
+
+        const clipboardText = (e.clipboardData || window.clipboardData)
+          ? (e.clipboardData || window.clipboardData).getData('text')
+          : '';
+
+        if (!isNumericExcelPaste(clipboardText)) {
+          showToast(
+            'Pegado de Texto Bloqueado',
+            'Solo se permite pegar cifras numéricas calculadas en Excel (ej. $4.441.667). Las respuestas de texto deben digitarse manualmente.',
+            'error'
+          );
+          return;
+        }
+
+        const cleanNumber = clipboardText.trim();
+        try {
+          const start = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length;
+          const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : target.value.length;
+          if (typeof target.setRangeText === 'function') {
+            target.setRangeText(cleanNumber, start, end, 'end');
+          } else {
+            target.value = target.value.slice(0, start) + cleanNumber + target.value.slice(end);
+          }
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch (insertErr) {
+          console.warn('Error insertando cifra validada:', insertErr);
+        }
+      },
+
+      // 8.1 Bloqueo de arrastrar y soltar texto externo hacia los campos de respuesta
+      drop: (e) => {
+        if (!AppState.isExamActive || AppState.isBlocked || this.isPaused) return;
+        if (e.target && typeof e.target.closest === 'function' && e.target.closest('#excelDropZone')) {
+          return; // Permitir soltar archivo .xlsx únicamente en la zona de anexo final
+        }
         e.preventDefault();
-        showToast('Acción Restringida', 'Solo puede pegar contenido dentro de los campos de respuesta.', 'warning');
+        showToast(
+          'Arrastre de Texto Bloqueado',
+          'No se permite arrastrar texto externo hacia los campos de respuesta.',
+          'warning'
+        );
       },
 
       // 9. Clic derecho / menú contextual neutralizado (sin anulación accidental por touchpad)
@@ -787,25 +842,25 @@ const AntiFraudSystem = {
           return;
         }
 
-        // Ctrl+C (Copiar)
-        if (isCtrlOrCmd && key === 'C') {
-          const targetTag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-          if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
-            return; // Permitir copiar en sus propios campos de respuesta
-          }
+        // Ctrl+C / Ctrl+X (Copiar o Cortar bloqueado en toda la plataforma)
+        if (isCtrlOrCmd && (key === 'C' || key === 'X')) {
           e.preventDefault();
-          showToast('Acción Restringida', 'El copiado de preguntas está protegido.', 'warning');
+          showToast(
+            'Copia Bloqueada',
+            'Copiar o cortar contenido dentro de la plataforma está deshabilitado durante la evaluación.',
+            'warning'
+          );
           return;
         }
 
-        // Ctrl+V (Pegar)
+        // Ctrl+V (Pegar: fuera de campos se bloquea; dentro de campos lo filtra el evento paste aceptando solo cifras)
         if (isCtrlOrCmd && key === 'V') {
           const targetTag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
           if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
-            return; // Permitir pegar en sus campos de respuesta
+            return; // El manejador 'paste' validará que sea exclusivamente una cifra numérica de Excel
           }
           e.preventDefault();
-          showToast('Acción Restringida', 'Solo puede pegar dentro de los campos de respuesta.', 'warning');
+          showToast('Acción Restringida', 'El pegado está deshabilitado.', 'warning');
           return;
         }
 
@@ -847,6 +902,7 @@ const AntiFraudSystem = {
     document.addEventListener('copy', this.eventHandlers.copy);
     document.addEventListener('cut', this.eventHandlers.cut);
     document.addEventListener('paste', this.eventHandlers.paste);
+    document.addEventListener('drop', this.eventHandlers.drop);
     document.addEventListener('contextmenu', this.eventHandlers.contextMenu);
     document.addEventListener('selectstart', this.eventHandlers.selectStart);
     document.addEventListener('keydown', this.eventHandlers.keyDown);
@@ -867,6 +923,7 @@ const AntiFraudSystem = {
     document.removeEventListener('copy', this.eventHandlers.copy);
     document.removeEventListener('cut', this.eventHandlers.cut);
     document.removeEventListener('paste', this.eventHandlers.paste);
+    document.removeEventListener('drop', this.eventHandlers.drop);
     document.removeEventListener('contextmenu', this.eventHandlers.contextMenu);
     document.removeEventListener('selectstart', this.eventHandlers.selectStart);
     document.removeEventListener('keydown', this.eventHandlers.keyDown);
